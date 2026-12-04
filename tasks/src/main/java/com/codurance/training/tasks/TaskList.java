@@ -4,29 +4,26 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.PrintWriter;
-import java.util.ArrayList;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
 
-public final class TaskList {
+public final class TaskList implements Runnable {
     private static final String QUIT = "quit";
 
-    private final Map<String, List<Task>> tasks = new LinkedHashMap<>();
+    private final TaskRepository repository = new TaskRepository();
     private final BufferedReader in;
     private final PrintWriter out;
 
-    private long lastId = 0;
-
-    public static void main(String[] args) throws Exception {
-        new TaskList().run();
+    public static void main(String[] args) {
+        BufferedReader in = new BufferedReader(new InputStreamReader(System.in));
+        PrintWriter out = new PrintWriter(System.out, true);
+        new TaskList(in, out).run();
     }
 
-    public TaskList() {
-        this.in = new BufferedReader(new InputStreamReader(System.in));
-        this.out = new PrintWriter(System.out);
+    public TaskList(BufferedReader reader, PrintWriter writer) {
+        this.in = reader;
+        this.out = writer;
     }
 
+    @Override
     public void run() {
         while (true) {
             out.print("> ");
@@ -37,7 +34,7 @@ public final class TaskList {
             } catch (IOException e) {
                 throw new RuntimeException(e);
             }
-            if (command.equals(QUIT)) {
+            if (command == null || command.equals(QUIT)) {
                 break;
             }
             execute(command);
@@ -47,101 +44,156 @@ public final class TaskList {
     private void execute(String commandLine) {
         String[] commandRest = commandLine.split(" ", 2);
         String command = commandRest[0];
-        switch (command) {
-            case "show":
-                show();
+        String args = commandRest.length > 1 ? commandRest[1] : "";
+
+        try {
+            switch (command) {
+                case "show":
+                    TaskView.byProject().render(repository, out);
+                    break;
+                case "view":
+                    view(args);
+                    break;
+                case "add":
+                    add(args);
+                    break;
+                case "check":
+                    setDone(args, true);
+                    break;
+                case "uncheck":
+                    setDone(args, false);
+                    break;
+                case "deadline":
+                    deadline(args);
+                    break;
+                case "today":
+                    today();
+                    break;
+                case "delete":
+                    delete(args);
+                    break;
+                case "help":
+                    help();
+                    break;
+                default:
+                    out.printf("I don't know what the command \"%s\" exists.%n", commandLine);
+                    break;
+            }
+        } catch (IllegalArgumentException e) {
+            out.println(e.getMessage());
+        }
+    }
+
+    private void view(String args) {
+        switch (args.trim()) {
+            case "by project":
+                TaskView.byProject().render(repository, out);
                 break;
-            case "add":
-                add(commandRest[1]);
+            case "by date":
+                TaskView.byCreatedDate().render(repository, out);
                 break;
-            case "check":
-                check(commandRest[1]);
-                break;
-            case "uncheck":
-                uncheck(commandRest[1]);
-                break;
-            case "help":
-                help();
+            case "by deadline":
+                TaskView.byDeadline().render(repository, out);
                 break;
             default:
-                error(command);
+                out.printf("I don't know what the command \"view %s\" exists.%n", args);
                 break;
         }
     }
 
-    private void show() {
-        for (Map.Entry<String, List<Task>> project : tasks.entrySet()) {
-            out.println(project.getKey());
-            for (Task task : project.getValue()) {
-                out.printf("    [%c] %d: %s%n", (task.isDone() ? 'x' : ' '), task.getId(), task.getDescription());
-            }
-            out.println();
-        }
-    }
-
-    private void add(String commandLine) {
-        String[] subcommandRest = commandLine.split(" ", 2);
+    private void add(String args) {
+        String[] subcommandRest = args.split(" ", 2);
         String subcommand = subcommandRest[0];
+        String rest = subcommandRest.length > 1 ? subcommandRest[1] : "";
+
         if (subcommand.equals("project")) {
-            addProject(subcommandRest[1]);
+            repository.addProject(new ProjectName(rest));
         } else if (subcommand.equals("task")) {
-            String[] projectTask = subcommandRest[1].split(" ", 2);
-            addTask(projectTask[0], projectTask[1]);
+            addTask(rest);
         }
     }
 
-    private void addProject(String name) {
-        tasks.put(name, new ArrayList<Task>());
-    }
+    private void addTask(String args) {
+        String[] parts = args.split(" ", 2);
+        if (parts.length < 2) {
+            throw new IllegalArgumentException("Project and description are required.");
+        }
 
-    private void addTask(String project, String description) {
-        List<Task> projectTasks = tasks.get(project);
-        if (projectTasks == null) {
-            out.printf("Could not find a project with the name \"%s\".", project);
-            out.println();
+        ProjectName project = new ProjectName(parts[0]);
+        if (!repository.hasProject(project)) {
+            out.printf("Could not find a project with the name \"%s\".%n", project.value());
             return;
         }
-        projectTasks.add(new Task(nextId(), description, false));
+
+        String remainder = parts[1];
+        TaskId id;
+        String description;
+
+        if (remainder.startsWith("--id ")) {
+            String[] idParts = remainder.substring(5).split(" ", 2);
+            if (idParts.length < 2) {
+                throw new IllegalArgumentException("Task description is required after custom ID.");
+            }
+            id = new TaskId(idParts[0]);
+            if (repository.existsId(id)) {
+                throw new IllegalArgumentException("Task ID already exists.");
+            }
+            description = idParts[1];
+        } else {
+            id = repository.nextId();
+            description = remainder;
+        }
+
+        repository.addTask(project, new Task(id, description, TaskDate.today()));
     }
 
-    private void check(String idString) {
-        setDone(idString, true);
+    private void setDone(String idText, boolean done) {
+        TaskId id = new TaskId(idText.trim());
+        boolean found = done ? repository.check(id) : repository.uncheck(id);
+        if (!found) {
+            out.printf("Could not find a task with an ID of %s.%n", id.value());
+        }
     }
 
-    private void uncheck(String idString) {
-        setDone(idString, false);
+    private void deadline(String args) {
+        String[] parts = args.split(" ", 2);
+        if (parts.length < 2) {
+            throw new IllegalArgumentException("Usage: deadline <ID> <YYYY-MM-DD>");
+        }
+        TaskId id = new TaskId(parts[0]);
+        TaskDate date = TaskDate.parse(parts[1]);
+        if (!repository.setDeadline(id, date)) {
+            out.printf("Could not find a task with an ID of %s.%n", id.value());
+        }
     }
 
-    private void setDone(String idString, boolean done) {
-        int id = Integer.parseInt(idString);
-        for (Map.Entry<String, List<Task>> project : tasks.entrySet()) {
-            for (Task task : project.getValue()) {
-                if (task.getId() == id) {
-                    task.setDone(done);
-                    return;
-                }
+    private void today() {
+        for (Task task : repository.allTasks()) {
+            if (task.isPendingForToday()) {
+                out.println(task.formatForConsole());
             }
         }
-        out.printf("Could not find a task with an ID of %d.", id);
-        out.println();
+    }
+
+    private void delete(String idText) {
+        TaskId id = new TaskId(idText.trim());
+        if (!repository.delete(id)) {
+            out.printf("Could not find a task with an ID of %s.%n", id.value());
+        }
     }
 
     private void help() {
         out.println("Commands:");
-        out.println("  show");
+        out.println("  view by project");
+        out.println("  view by date");
+        out.println("  view by deadline");
         out.println("  add project <project name>");
-        out.println("  add task <project name> <task description>");
+        out.println("  add task <project name> [--id <customId>] <task description>");
         out.println("  check <task ID>");
         out.println("  uncheck <task ID>");
+        out.println("  deadline <task ID> <YYYY-MM-DD>");
+        out.println("  today");
+        out.println("  delete <task ID>");
         out.println();
-    }
-
-    private void error(String command) {
-        out.printf("I don't know what the command \"%s\" is.", command);
-        out.println();
-    }
-
-    private long nextId() {
-        return ++lastId;
     }
 }
